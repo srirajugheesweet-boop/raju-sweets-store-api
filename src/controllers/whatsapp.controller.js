@@ -69,7 +69,8 @@ const sendWhatsAppCloudMessage = async ({ to, message, template }) => {
     endpoint,
     to: formattedTo,
     type: payload.type,
-    templateName: template?.name
+    templateName: template?.name,
+    components: template?.components
   });
 
   const response = await fetch(endpoint, {
@@ -195,6 +196,12 @@ export const sendOrderReadyNotification = async (req, res, next) => {
 
     let cloudRes;
 
+    const sanitizeTemplateText = (val) =>
+      String(val ?? '')
+        .replace(/[\r\n\t]+/g, ' ')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+
     if (templateName) {
       cloudRes = await sendWhatsAppCloudMessage({
         to,
@@ -205,10 +212,10 @@ export const sendOrderReadyNotification = async (req, res, next) => {
             {
               type: 'body',
               parameters: [
-                { type: 'text', text: String(customerName).trim() },
-                { type: 'text', text: String(boxes).trim() },
-                { type: 'text', text: String(pendingAmount).trim() },
-                { type: 'text', text: String(paymentStatus).trim() }
+                { type: 'text', text: sanitizeTemplateText(customerName) },
+                { type: 'text', text: sanitizeTemplateText(boxes) },
+                { type: 'text', text: sanitizeTemplateText(pendingAmount) },
+                { type: 'text', text: sanitizeTemplateText(paymentStatus) }
               ]
             }
           ]
@@ -346,7 +353,8 @@ export const sendInvoiceNotification = async (req, res, next) => {
 
     // Send Meta WhatsApp Cloud API template with:
     // Body params: {{1}} Customer Name, {{2}} Invoice ID, {{3}} Amount, {{4}} Date
-    // CTA URL button param (index 0): {{1}} dynamic path suffix -> /appinvoices/{{1}}
+    // CTA URL button param (index 0): include leading '/' because Meta template URL has /appinvoices{{1}}
+    const buttonUrlParam = `/${encodedInvoiceId}`;
     const cloudRes = await sendWhatsAppCloudMessage({
       to,
       template: {
@@ -369,7 +377,7 @@ export const sendInvoiceNotification = async (req, res, next) => {
             sub_type: 'url',
             index: '0',
             parameters: [
-              { type: 'text', text: encodedInvoiceId }
+              { type: 'text', text: buttonUrlParam }
             ]
           }
         ]
