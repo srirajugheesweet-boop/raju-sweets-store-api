@@ -1,114 +1,142 @@
-import twilio from 'twilio';
-import { generatePdfBuffer } from '../utils/invoicePdf.js';
-import { 
-  uploadPrivatePdf, 
-  getPrivateSignedUrl,
-  uploadPrivateInvoiceImage,
-  getPrivateSignedImageUrl
-} from '../utils/cloudinary.js';
+/**
+ * Meta WhatsApp Cloud API Controller
+ * Sends template & text messages directly via https://graph.facebook.com
+ */
 
 /**
- * Shared helper to send a WhatsApp message using Twilio
+ * Formats a phone number to WhatsApp Cloud API standard (digits only with country code, no '+').
+ * Example: "9876543210" or "+91 98765-43210" -> "919876543210"
  */
-const sendWhatsAppHelper = async ({ to, message, contentSid, contentVariables }) => {
-  const accountSid = process.env.TWILIO_ACCOUNT_SID;
-  const authToken = process.env.TWILIO_AUTH_TOKEN;
-  const fromNumber = process.env.TWILIO_WHATSAPP_FROM;
+const formatPhoneForCloudApi = (to) => {
+  let digits = String(to || '').replace(/^whatsapp:/i, '').replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.length === 10) {
+    digits = '91' + digits;
+  }
+  return digits;
+};
 
-  // Validate Twilio Credentials configuration
+/**
+ * Shared helper to send a message via Meta WhatsApp Cloud API
+ */
+const sendWhatsAppCloudMessage = async ({ to, message, template }) => {
+  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+  const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
+  const apiVersion = process.env.WHATSAPP_API_VERSION || 'v21.0';
+
   if (
-    !accountSid || 
-    !authToken || 
-    !fromNumber || 
-    accountSid.includes('your_twilio') || 
-    authToken.includes('your_twilio')
+    !phoneNumberId ||
+    !accessToken ||
+    phoneNumberId.includes('your_') ||
+    accessToken.includes('your_')
   ) {
-    const configError = new Error('Twilio credentials are not configured or are still using default placeholders in the .env file.');
+    const configError = new Error(
+      'WhatsApp Cloud API credentials (WHATSAPP_PHONE_NUMBER_ID and WHATSAPP_ACCESS_TOKEN) are not configured in .env.'
+    );
     configError.statusCode = 500;
     throw configError;
   }
 
-  // Format the recipient phone number to Twilio's WhatsApp standard: "whatsapp:+<country_code><number>"
-  let formattedTo = to.trim().replace(/[\s-()]/g, '');
-  if (!formattedTo.startsWith('whatsapp:')) {
-    if (/^\d{10}$/.test(formattedTo)) {
-      formattedTo = '+91' + formattedTo;
-    } else if (!formattedTo.startsWith('+')) {
-      formattedTo = '+' + formattedTo;
-    }
-    formattedTo = `whatsapp:${formattedTo}`;
+  const formattedTo = formatPhoneForCloudApi(to);
+  if (!formattedTo) {
+    const phoneError = new Error('Invalid recipient phone number.');
+    phoneError.statusCode = 400;
+    throw phoneError;
   }
 
-  // Ensure the sender number is prefixed with "whatsapp:"
-  let formattedFrom = fromNumber.trim();
-  if (!formattedFrom.startsWith('whatsapp:')) {
-    formattedFrom = `whatsapp:${formattedFrom}`;
+  const endpoint = `https://graph.facebook.com/${apiVersion}/${phoneNumberId.trim()}/messages`;
+
+  const payload = template
+    ? {
+        messaging_product: 'whatsapp',
+        recipient_type: 'individual',
+        to: formattedTo,
+        type: 'template',
+        template
+      }
+    : {
+        messaging_product: 'whatsapp',
+        recipient_type: 'individual',
+        to: formattedTo,
+        type: 'text',
+        text: {
+          preview_url: true,
+          body: message
+        }
+      };
+
+  console.log('WhatsApp Cloud API request:', {
+    endpoint,
+    to: formattedTo,
+    type: payload.type,
+    templateName: template?.name
+  });
+
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken.trim()}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(payload)
+  });
+
+  const data = await response.json().catch(() => ({}));
+
+  if (!response.ok || data.error) {
+    const apiMsg =
+      data?.error?.error_user_msg ||
+      data?.error?.message ||
+      `WhatsApp Cloud API request failed with status ${response.status}`;
+    const apiErr = new Error(apiMsg);
+    apiErr.statusCode = response.status >= 400 && response.status < 600 ? response.status : 502;
+    apiErr.details = data?.error;
+    throw apiErr;
   }
 
-  // Initialize Twilio client
-  const client = twilio(accountSid, authToken);
-
-  // Prepare payload options
-  const messageOptions = {
-    from: formattedFrom,
-    to: formattedTo
+  return {
+    messageId: data?.messages?.[0]?.id || '',
+    status: data?.messages?.[0]?.message_status || 'accepted',
+    to: data?.contacts?.[0]?.wa_id || formattedTo,
+    raw: data
   };
-
-  if (contentSid) {
-    messageOptions.contentSid = contentSid;
-    if (contentVariables) {
-      messageOptions.contentVariables = typeof contentVariables === 'string'
-        ? contentVariables
-        : JSON.stringify(contentVariables);
-    }
-  } else {
-    messageOptions.body = message;
-  }
-
-  // Send the message
-  console.log("Twilio client.messages.create payload:", messageOptions);
-  return await client.messages.create(messageOptions);
 };
 
 /**
- * Controller to send a freeform WhatsApp message using Twilio
+ * Controller to send a freeform WhatsApp text message using Meta WhatsApp Cloud API
  * POST /api/whatsapp/send
  */
 export const sendWhatsAppMessage = async (req, res, next) => {
   try {
-    const { to, message } = req.body;
+    const { to, message } = req.body || {};
 
-    // Validate inputs
-    if (!to || !to.trim()) {
+    if (!to || !String(to).trim()) {
       return res.status(400).json({
         success: false,
         message: 'Recipient number "to" is required.'
       });
     }
 
-    if (!message || !message.trim()) {
+    if (!message || !String(message).trim()) {
       return res.status(400).json({
         success: false,
         message: 'Message body "message" is required.'
       });
     }
 
-    const twilioResponse = await sendWhatsAppHelper({ to, message });
+    const cloudRes = await sendWhatsAppCloudMessage({ to, message });
 
     return res.status(200).json({
       success: true,
       message: 'WhatsApp message sent successfully.',
       data: {
-        sid: twilioResponse.sid,
-        status: twilioResponse.status,
-        to: twilioResponse.to,
-        from: twilioResponse.from,
-        dateCreated: twilioResponse.dateCreated
+        messageId: cloudRes.messageId,
+        status: cloudRes.status,
+        to: cloudRes.to
       }
     });
-
   } catch (error) {
-    console.error("WhatsApp Message Error:", error);
+    console.error('WhatsApp Message Error:', error);
     if (error.statusCode) {
       return res.status(error.statusCode).json({
         success: false,
@@ -120,22 +148,21 @@ export const sendWhatsAppMessage = async (req, res, next) => {
 };
 
 /**
- * Controller to send the "Order Ready" WhatsApp template
+ * Controller to send the "Order Ready" WhatsApp notification via Cloud API
  * POST /api/whatsapp/send-order-ready
  */
 export const sendOrderReadyNotification = async (req, res, next) => {
   try {
-    const { to, customerName, boxes, pendingAmount, paymentStatus } = req.body;
+    const { to, customerName, boxes, pendingAmount, paymentStatus } = req.body || {};
 
-    // Validate inputs
-    if (!to || !to.trim()) {
+    if (!to || !String(to).trim()) {
       return res.status(400).json({
         success: false,
         message: 'Recipient number "to" is required.'
       });
     }
 
-    if (!customerName || !customerName.trim()) {
+    if (!customerName || !String(customerName).trim()) {
       return res.status(400).json({
         success: false,
         message: 'Customer name "customerName" is required.'
@@ -149,69 +176,73 @@ export const sendOrderReadyNotification = async (req, res, next) => {
       });
     }
 
-    if (!pendingAmount || !pendingAmount.trim()) {
+    if (!pendingAmount || !String(pendingAmount).trim()) {
       return res.status(400).json({
         success: false,
         message: 'Pending amount "pendingAmount" is required.'
       });
     }
 
-    if (!paymentStatus || !paymentStatus.trim()) {
+    if (!paymentStatus || !String(paymentStatus).trim()) {
       return res.status(400).json({
         success: false,
         message: 'Payment status "paymentStatus" is required.'
       });
     }
 
-    const templateSid = process.env.TWILIO_WHATSAPP_TEMPLATE_SID;
-    let twilioResponse;
+    const templateName = (process.env.WHATSAPP_ORDER_READY_TEMPLATE_NAME || '').trim();
+    const templateLang = (process.env.WHATSAPP_ORDER_READY_TEMPLATE_LANG || 'en').trim();
 
-    if (templateSid && templateSid !== 'your_approved_template_content_sid_here') {
-      // Send message using approved WhatsApp template to allow sending outside the 24h messaging window
-      const contentVariables = {
-        "1": customerName.trim(),
-        "2": String(boxes).trim(),
-        "3": pendingAmount.trim(),
-        "4": paymentStatus.trim()
-      };
-      twilioResponse = await sendWhatsAppHelper({
+    let cloudRes;
+
+    if (templateName) {
+      cloudRes = await sendWhatsAppCloudMessage({
         to,
-        contentSid: templateSid,
-        contentVariables
+        template: {
+          name: templateName,
+          language: { code: templateLang },
+          components: [
+            {
+              type: 'body',
+              parameters: [
+                { type: 'text', text: String(customerName).trim() },
+                { type: 'text', text: String(boxes).trim() },
+                { type: 'text', text: String(pendingAmount).trim() },
+                { type: 'text', text: String(paymentStatus).trim() }
+              ]
+            }
+          ]
+        }
       });
     } else {
-      // Fallback: Construct the exact approved WhatsApp template body (fails outside 24h window)
-      const message = `Hello ${customerName.trim()} 👋,
+      const message = `Hello ${String(customerName).trim()} 👋,
 
 Greetings from RAJU GHEE SWEETS!
 
 Your order is ready for delivery. 🚚
 
 📦 Boxes: ${String(boxes).trim()}
-💰 Pending Amount: ${pendingAmount.trim()}
-💳 Payment Status: ${paymentStatus.trim()}
+💰 Pending Amount: ${String(pendingAmount).trim()}
+💳 Payment Status: ${String(paymentStatus).trim()}
 
 Please be ready to receive the delivery.
 
 Thank you for your business! 😊`.replace(/\r\n/g, '\n');
 
-      twilioResponse = await sendWhatsAppHelper({ to, message });
+      cloudRes = await sendWhatsAppCloudMessage({ to, message });
     }
 
     return res.status(200).json({
       success: true,
-      message: 'WhatsApp "Order Ready" template message sent successfully.',
+      message: 'WhatsApp "Order Ready" notification sent successfully.',
       data: {
-        sid: twilioResponse.sid,
-        status: twilioResponse.status,
-        to: twilioResponse.to,
-        from: twilioResponse.from,
-        dateCreated: twilioResponse.dateCreated
+        messageId: cloudRes.messageId,
+        status: cloudRes.status,
+        to: cloudRes.to
       }
     });
-
   } catch (error) {
-    console.error("Order Ready Notification Error:", error);
+    console.error('Order Ready Notification Error:', error);
     if (error.statusCode) {
       return res.status(error.statusCode).json({
         success: false,
@@ -223,104 +254,141 @@ Thank you for your business! 😊`.replace(/\r\n/g, '\n');
 };
 
 /**
- * Controller to send the "Order Confirmed" WhatsApp template with private PDF Invoice
+ * Helper to format an invoice date cleanly for the WhatsApp invoice template.
+ */
+const formatInvoiceDateForWhatsApp = (record = {}) => {
+  try {
+    if (record.createdAt?.seconds) {
+      return new Date(record.createdAt.seconds * 1000).toLocaleDateString('en-IN', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric'
+      });
+    }
+    if (record.billDate && typeof record.billDate === 'string') {
+      const parts = record.billDate.split('-').map(Number);
+      if (parts.length === 3) {
+        return new Date(parts[0], parts[1] - 1, parts[2]).toLocaleDateString('en-IN', {
+          day: '2-digit',
+          month: 'short',
+          year: 'numeric'
+        });
+      }
+    }
+    if (record.date && typeof record.date === 'string') {
+      return record.date;
+    }
+    if (record.deliveryDate && typeof record.deliveryDate === 'string') {
+      const parts = record.deliveryDate.split('-').map(Number);
+      if (parts.length === 3 && parts[0] > 1900) {
+        return new Date(parts[0], parts[1] - 1, parts[2]).toLocaleDateString('en-IN', {
+          day: '2-digit',
+          month: 'short',
+          year: 'numeric'
+        });
+      }
+      return record.deliveryDate;
+    }
+  } catch {
+    // ignore formatting fallback
+  }
+  return new Date().toLocaleDateString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric'
+  });
+};
+
+/**
+ * Controller to send the Invoice Ready WhatsApp template (clinet_invoice_template)
+ * via Meta WhatsApp Cloud API with dynamic URL button (/appinvoices/:invoiceId).
+ * No Cloudinary upload is performed.
+ * POST /api/whatsapp/send-invoice
  * POST /api/whatsapp/send-order-confirmation
  */
-export const sendOrderConfirmationNotification = async (req, res, next) => {
+export const sendInvoiceNotification = async (req, res, next) => {
   try {
-    const { order, invoiceImage } = req.body;
-    if (!order) {
+    const { order, bill, invoice, phone } = req.body || {};
+    const record = invoice || order || bill;
+
+    if (!record) {
       return res.status(400).json({
         success: false,
-        message: 'Order details "order" is required.'
+        message: 'Invoice/order/bill details are required.'
       });
     }
 
-    const to = order.customerPhone || '';
-    if (!to || !to.trim()) {
+    const to = phone || record.customerPhone || record.phone || '';
+    if (!to || !String(to).trim()) {
       return res.status(400).json({
         success: false,
-        message: 'Customer phone is required on the order.'
+        message: 'Customer phone is required.'
       });
     }
 
-    let invoiceUrl = '';
-
-    // If base64 invoice image is sent, upload it as private image
-    if (invoiceImage && invoiceImage.trim().startsWith('data:image')) {
-      try {
-        console.log("Uploading base64 invoice image to Cloudinary for order:", order.orderId);
-        const uploadResult = await uploadPrivateInvoiceImage(invoiceImage, order.orderId);
-        console.log("Cloudinary image upload successful:", uploadResult.public_id);
-
-        // Get signed URL for the image
-        invoiceUrl = getPrivateSignedImageUrl(order.orderId);
-        console.log("Generated secure Cloudinary invoice image URL:", invoiceUrl);
-      } catch (imageUploadError) {
-        console.error("Failed to upload invoice image to Cloudinary:", imageUploadError.message);
-      }
+    const invoiceId = record.billId || record.orderId || record.id;
+    if (!invoiceId) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invoice ID is required.'
+      });
     }
 
-    // Fallback to generating and uploading PDF if image upload failed or was not provided
-    if (!invoiceUrl) {
-      try {
-        // 1. Generate PDF buffer
-        console.log("Generating invoice PDF buffer for order:", order.orderId);
-        const pdfBuffer = await generatePdfBuffer(order);
+    const customerName = (record.customerName || 'Valued Customer').trim();
+    const formattedAmount = Number(record.totalAmount || 0).toFixed(2);
+    const formattedDate = formatInvoiceDateForWhatsApp(record);
+    const encodedInvoiceId = encodeURIComponent(String(invoiceId));
+    const baseUrl = (process.env.PUBLIC_APP_URL || 'https://software.srirajugheesweets.in').replace(/\/+$/, '');
+    const invoiceUrl = `${baseUrl}/appinvoices/${encodedInvoiceId}`;
 
-        // 2. Upload to Cloudinary
-        console.log("Uploading invoice PDF to Cloudinary...");
-        const uploadResult = await uploadPrivatePdf(pdfBuffer, order.orderId);
-        console.log("Cloudinary upload successful:", uploadResult.public_id);
-        
-        // 3. Get signed URL
-        invoiceUrl = getPrivateSignedUrl(order.orderId);
-        console.log("Generated secure Cloudinary invoice URL:", invoiceUrl);
-      } catch (uploadError) {
-        console.error("Failed to generate/upload PDF to Cloudinary:", uploadError.message);
-        // Fallback placeholder URL so Twilio doesn't fail
-        invoiceUrl = `https://raju-sweets-store.vercel.app/orders/${order.orderId}`;
-      }
-    }
+    const templateName = (process.env.WHATSAPP_INVOICE_TEMPLATE_NAME || 'clinet_invoice_template').trim();
+    const templateLang = (process.env.WHATSAPP_INVOICE_TEMPLATE_LANG || 'en').trim();
 
-    // 4. Send Twilio template message
-    const templateSid = 'HX33743d99c66dcb635a0c596900549cca';
-    
-    const balance = Math.max(0, (order.totalAmount || 0) - (order.receivedAmount || 0));
-    const contentVariables = {
-      "1": order.customerName || 'Customer',
-      "2": "Raju Ghee sweets",
-      "3": order.orderId,
-      "4": String(order.items?.length || 0),
-      "5": `${order.deliveryDate || ''} ${order.deliveryTime || ''}`.trim() || 'N/A',
-      "6": Number(order.totalAmount || 0).toFixed(2),
-      "7": Number(order.receivedAmount || 0).toFixed(2),
-      "8": Number(balance).toFixed(2),
-      "9": invoiceUrl
-    };
-
-    console.log("Sending WhatsApp order confirmation template:", contentVariables);
-    const twilioResponse = await sendWhatsAppHelper({
+    // Send Meta WhatsApp Cloud API template with:
+    // Body params: {{1}} Customer Name, {{2}} Invoice ID, {{3}} Amount, {{4}} Date
+    // CTA URL button param (index 0): {{1}} dynamic path suffix -> /appinvoices/{{1}}
+    const cloudRes = await sendWhatsAppCloudMessage({
       to,
-      contentSid: templateSid,
-      contentVariables
+      template: {
+        name: templateName,
+        language: {
+          code: templateLang
+        },
+        components: [
+          {
+            type: 'body',
+            parameters: [
+              { type: 'text', text: customerName },
+              { type: 'text', text: String(invoiceId) },
+              { type: 'text', text: formattedAmount },
+              { type: 'text', text: formattedDate }
+            ]
+          },
+          {
+            type: 'button',
+            sub_type: 'url',
+            index: '0',
+            parameters: [
+              { type: 'text', text: encodedInvoiceId }
+            ]
+          }
+        ]
+      }
     });
 
     return res.status(200).json({
       success: true,
-      message: 'WhatsApp order confirmation message sent successfully.',
+      message: 'WhatsApp invoice template message sent successfully.',
       data: {
-        sid: twilioResponse.sid,
-        status: twilioResponse.status,
-        to: twilioResponse.to,
-        from: twilioResponse.from,
-        dateCreated: twilioResponse.dateCreated,
+        messageId: cloudRes.messageId,
+        status: cloudRes.status,
+        to: cloudRes.to,
+        templateName,
         invoiceUrl
       }
     });
-
   } catch (error) {
-    console.error("Order Confirmation Notification Error:", error);
+    console.error('Invoice WhatsApp Notification Error:', error);
     if (error.statusCode) {
       return res.status(error.statusCode).json({
         success: false,
@@ -331,3 +399,57 @@ export const sendOrderConfirmationNotification = async (req, res, next) => {
   }
 };
 
+// Backwards-compatible alias for /send-order-confirmation route
+export const sendOrderConfirmationNotification = sendInvoiceNotification;
+
+/**
+ * Controller to upload Quotation to Cloudinary and optionally send via WhatsApp
+ * POST /api/whatsapp/send-quotation
+ */
+export const sendQuotationNotification = async (req, res, next) => {
+  try {
+    const { quotation, quotationImage, previousPublicId } = req.body;
+    if (!quotation) {
+      return res.status(400).json({ success: false, message: 'Quotation data is required.' });
+    }
+
+    let quotationUrl = quotation.cloudinaryUrl || '';
+    let publicId = quotation.cloudinaryPublicId || '';
+
+    // Delete previous upload if updating an edited quotation
+    if (previousPublicId) {
+      try {
+        const { v2: cloudinary } = await import('cloudinary');
+        await cloudinary.uploader.destroy(previousPublicId);
+        console.log('Deleted previous Cloudinary quotation asset:', previousPublicId);
+      } catch (delErr) {
+        console.warn('Could not delete previous asset:', delErr.message);
+      }
+    }
+
+    // Upload new image if sent
+    if (quotationImage && quotationImage.trim().startsWith('data:image')) {
+      const { v2: cloudinary } = await import('cloudinary');
+      const sanitizedNo = (quotation.quotationNo || `QT_${Date.now()}`).toString().replace(/[^a-zA-Z0-9_-]/g, '_');
+      const uploadRes = await cloudinary.uploader.upload(quotationImage, {
+        folder: 'quotations',
+        public_id: `${sanitizedNo}_${Date.now()}`,
+        resource_type: 'image'
+      });
+      quotationUrl = uploadRes.secure_url;
+      publicId = uploadRes.public_id;
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'Quotation processed successfully.',
+      data: {
+        quotationUrl,
+        publicId
+      }
+    });
+  } catch (error) {
+    console.error('Quotation API Error:', error);
+    next(error);
+  }
+};
