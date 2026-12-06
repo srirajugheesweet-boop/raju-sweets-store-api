@@ -4,6 +4,18 @@
  */
 
 /**
+ * Sanitizes template parameter text for Meta WhatsApp Cloud API
+ * (no newlines, tabs, or >4 consecutive spaces; non-empty).
+ */
+const sanitizeTemplateText = (val, fallback = '-') => {
+  const cleaned = String(val ?? '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  return cleaned || fallback;
+};
+
+/**
  * Formats a phone number to WhatsApp Cloud API standard (digits only with country code, no '+').
  * Example: "9876543210" or "+91 98765-43210" -> "919876543210"
  */
@@ -85,6 +97,7 @@ const sendWhatsAppCloudMessage = async ({ to, message, template }) => {
   const data = await response.json().catch(() => ({}));
 
   if (!response.ok || data.error) {
+    console.error('WhatsApp Cloud API error response:', JSON.stringify(data?.error || data));
     const apiMsg =
       data?.error?.error_user_msg ||
       data?.error?.message ||
@@ -195,12 +208,6 @@ export const sendOrderReadyNotification = async (req, res, next) => {
     const templateLang = (process.env.WHATSAPP_ORDER_READY_TEMPLATE_LANG || 'en').trim();
 
     let cloudRes;
-
-    const sanitizeTemplateText = (val) =>
-      String(val ?? '')
-        .replace(/[\r\n\t]+/g, ' ')
-        .replace(/\s{2,}/g, ' ')
-        .trim();
 
     if (templateName) {
       cloudRes = await sendWhatsAppCloudMessage({
@@ -341,9 +348,9 @@ export const sendInvoiceNotification = async (req, res, next) => {
       });
     }
 
-    const customerName = (record.customerName || 'Valued Customer').trim();
+    const customerName = sanitizeTemplateText(record.customerName, 'Valued Customer');
     const formattedAmount = Number(record.totalAmount || 0).toFixed(2);
-    const formattedDate = formatInvoiceDateForWhatsApp(record);
+    const formattedDate = sanitizeTemplateText(formatInvoiceDateForWhatsApp(record), new Date().toLocaleDateString('en-IN'));
     const encodedInvoiceId = encodeURIComponent(String(invoiceId));
     const baseUrl = (process.env.PUBLIC_APP_URL || 'https://software.srirajugheesweets.in').replace(/\/+$/, '');
     const invoiceUrl = `${baseUrl}/appinvoices/${encodedInvoiceId}`;
@@ -367,7 +374,7 @@ export const sendInvoiceNotification = async (req, res, next) => {
             type: 'body',
             parameters: [
               { type: 'text', text: customerName },
-              { type: 'text', text: String(invoiceId) },
+              { type: 'text', text: sanitizeTemplateText(invoiceId) },
               { type: 'text', text: formattedAmount },
               { type: 'text', text: formattedDate }
             ]
